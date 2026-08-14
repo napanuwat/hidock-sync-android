@@ -1,5 +1,14 @@
 # Version History — HiDock Sync Android
 
+## v1.3 (2026-08-14)
+**Requirement:** เพิ่ม filter ตามความยาวไฟล์ (0-1 / 1-5 / 5-60 นาที) + filter ประเภท record (Normal / Whisper) + ปุ่ม Select New ที่เลือกเฉพาะไฟล์ยังไม่เคย sync ตาม filter ปัจจุบัน
+
+**สิ่งที่แก้:**
+- `parseDeviceName()` ระบุ `type: normal/whisper` จาก suffix ชื่อไฟล์บนเครื่อง: `-RecNN` = normal (เช่น `2026Aug14-184910-Rec11`), `-WipNN` = whisper (เช่น `2026Aug13-190718-Wip92`) — ชื่อตัวเลขล้วนที่เห็นบนเว็บ HiNotes เป็นแค่ชื่อ display ไม่ใช่ชื่อบนเครื่อง
+- เพิ่ม dropdown กรองความยาว (ประเมินจากขนาดไฟล์): ทุกความยาว / 0-1 / 1-5 / 5-60 นาที — bucket 5-60 เปิดขอบบน (ไฟล์ยาวกว่า 60 นาทีอยู่ bucket นี้) กันไฟล์หลุดจากทุก filter
+- เพิ่ม dropdown กรองประเภท: ทุกประเภท / Normal / Whisper + badge "W" สีม่วงหลังเวลาในตารางสำหรับไฟล์ whisper
+- ปุ่ม `✓ Select New`: ล้างที่ติ๊กไว้เดิม แล้วติ๊กเฉพาะไฟล์สถานะ new (ยังไม่มีบน OneDrive) ที่ผ่านทุก filter ที่เลือกอยู่
+
 ## v1.2 (2026-07-19)
 **Requirement:** ทำชื่อปุ่มให้เห็นลำดับการสแกนชัดเจนขึ้น
 

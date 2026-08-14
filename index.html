@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.2
+<!-- HiDock Sync Android — v1.3
      HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
@@ -32,6 +32,7 @@
   .dot.new { background: #dc2626; }
   .dot.unknown { background: #555; }
   .dot.done { background: #16a34a; box-shadow: 0 0 6px #16a34a; }
+  .wchip { background: #7c3aed; color: #fff; border-radius: 4px; font-size: .68rem; padding: 1px 5px; margin-left: 4px; }
   #importBar { position: fixed; left: 0; right: 0; bottom: 0; background: #181818; border-top: 1px solid #333;
                padding: 10px 12px; display: flex; gap: 10px; align-items: center; }
   #importBar button { flex: 1; font-size: 1.05rem; padding: 12px; }
@@ -45,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.2</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.3</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -77,6 +78,18 @@
     <option value="new">เฉพาะ New</option>
     <option value="all">ทั้งหมด</option>
   </select>
+  <select id="durFilterSel" aria-label="กรองตามความยาว">
+    <option value="all" selected>ทุกความยาว</option>
+    <option value="0-1">0-1 นาที</option>
+    <option value="1-5">1-5 นาที</option>
+    <option value="5-60">5-60 นาที</option>
+  </select>
+  <select id="typeFilterSel" aria-label="กรองตามประเภท record">
+    <option value="all" selected>ทุกประเภท</option>
+    <option value="normal">Normal</option>
+    <option value="whisper">Whisper</option>
+  </select>
+  <button id="btnSelectNew">✓ Select New</button>
   <span id="summary" style="font-size:.85rem; color:#aaa"></span>
 </div>
 
@@ -98,7 +111,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.2';
+const VERSION = 'v1.3';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -194,13 +207,15 @@ function parseDirectory(bytes) {
 }
 
 function parseDeviceName(name) {
+  // ชื่อบนเครื่อง: 2026Aug14-184910-Rec11 (normal) / 2026Aug13-190718-Wip92 (whisper)
   const m = name.match(/^(\d{4})([A-Za-z]{3})(\d{2})-(\d{2})(\d{2})(\d{2})/);
   if (!m) return null;
   const months = { Jan:1,Feb:2,Mar:3,Apr:4,May:5,Jun:6,Jul:7,Aug:8,Sep:9,Oct:10,Nov:11,Dec:12 };
   const mo = months[m[2]];
   if (!mo) return null;
   const mm = String(mo).padStart(2, '0');
-  return { date: `${m[1]}-${mm}-${m[3]}`, time: `${m[4]}:${m[5]}:${m[6]}`, key: `${m[1]}${mm}${m[3]}_${m[4]}${m[5]}${m[6]}` };
+  const type = /-Wip\d*/i.test(name) ? 'whisper' : 'normal';
+  return { date: `${m[1]}-${mm}-${m[3]}`, time: `${m[4]}:${m[5]}:${m[6]}`, key: `${m[1]}${mm}${m[3]}_${m[4]}${m[5]}${m[6]}`, type };
 }
 
 async function downloadFromDevice(f, progressCb) {
@@ -453,12 +468,26 @@ async function importSelected() {
 }
 
 // ================= UI =================
+function estMinsExact(f) { return f.size / devInfo.bytesPerSec / 60; }
+
 function visibleFiles() {
   const mode = $('filterSel').value;
-  if (mode === 'new') return allFiles.filter(f => f.status === 'new');
-  if (mode === 'all') return allFiles;
-  const dates = new Set(recentDates());
-  return allFiles.filter(f => dates.has(f.date));
+  let files;
+  if (mode === 'new') files = allFiles.filter(f => f.status === 'new');
+  else if (mode === 'all') files = allFiles;
+  else {
+    const dates = new Set(recentDates());
+    files = allFiles.filter(f => dates.has(f.date));
+  }
+  const dur = $('durFilterSel').value;
+  if (dur !== 'all') {
+    // bucket สุดท้าย (5-60) เปิดขอบบน กันไฟล์ยาวกว่า 60 นาทีหลุดจากทุก filter
+    const [lo, hi] = dur.split('-').map(Number);
+    files = files.filter(f => { const m = estMinsExact(f); return m >= lo && (hi >= 60 || m < hi); });
+  }
+  const type = $('typeFilterSel').value;
+  if (type !== 'all') files = files.filter(f => f.type === type);
+  return files;
 }
 
 function renderTable() {
@@ -480,7 +509,7 @@ function renderTable() {
       html += `<tr>
         <td><input type="checkbox" ${f.checked ? 'checked' : ''} ${f.status === 'local' ? 'disabled' : ''} onchange="toggleFile(${i}, this.checked)"></td>
         <td><span class="dot ${dot}" title="${f.status}"></span></td>
-        <td>${f.time}</td>
+        <td>${f.time}${f.type === 'whisper' ? ' <span class="wchip">W</span>' : ''}</td>
         <td class="num">${fmtMB(f.size)}</td>
         <td class="num">~${est} นาที</td>
       </tr>`;
@@ -516,6 +545,16 @@ $('checkDaysSel').onchange = () => {
   renderTable();
 };
 $('filterSel').onchange = renderTable;
+$('durFilterSel').onchange = renderTable;
+$('typeFilterSel').onchange = renderTable;
+$('btnSelectNew').onclick = () => {
+  // เลือกเฉพาะไฟล์ new (ยังไม่เคย sync) ที่ผ่าน filter ปัจจุบัน — ล้างที่เลือกไว้ก่อนหน้าทิ้ง
+  for (const f of allFiles) if (f.status !== 'local') f.checked = false;
+  let n = 0;
+  for (const f of visibleFiles()) if (f.status === 'new' && !f.imported) { f.checked = true; n++; }
+  setStatus(`✓ เลือกไฟล์ New ตาม filter ปัจจุบัน: ${n} ไฟล์`);
+  renderTable();
+};
 
 log(`HiDock Sync ${VERSION} loaded`);
 log(`WebUSB available: ${!!navigator.usb}`);
