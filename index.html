@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.5
+<!-- HiDock Sync Android — v1.6
      HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
@@ -46,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.5</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.6</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -112,7 +112,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.5';
+const VERSION = 'v1.6';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -240,6 +240,9 @@ async function scanFiles() {
     }
     if (parsed.length) log(`DIAG ลำดับบนเครื่อง: แรก ${parsed[0].name} / ท้าย ${parsed[parsed.length - 1].name}`);
     log(`DIAG ชื่อที่อ่านวันที่ไม่ออก ${rejectedNames.length} ชื่อ${rejectedNames.length ? ': ' + rejectedNames.slice(-6).join(' | ') : ''}`);
+    const verCount = {};
+    for (const f of parsed) verCount[f.ver] = (verCount[f.ver] || 0) + 1;
+    log('DIAG รหัส version ของ entry: ' + Object.entries(verCount).map(([v, n]) => `0x${Number(v).toString(16).padStart(2, '0')}=${n}`).join(', '));
     const seen = new Set();
     allFiles = parsed.filter(f => !seen.has(f.name) && seen.add(f.name));
     allFiles.sort((a, b) => b.key.localeCompare(a.key));   // ล่าสุดก่อน
@@ -273,7 +276,9 @@ function parseDirectory(bytes) {
   const files = [];
   let i = 0;
   while (i < bytes.length - 8) {
-    if ((bytes[i] === 0x04 || bytes[i] === 0x05) && bytes[i + 1] === 0x00 && bytes[i + 2] === 0x00) {
+    // v1.6: byte แรกของ entry = รหัส version ของไฟล์ (เคยเจอ 04, 05 และ 0a ตั้งแต่ไฟล์ 2026-12-03) — รับทุกค่าที่ไม่ใช่ 0
+    // กัน false positive ด้วยชื่อที่ต้องมี .hd และขึ้นต้นเป็นวันที่ตาม parseDeviceName()
+    if (bytes[i] !== 0x00 && bytes[i + 1] === 0x00 && bytes[i + 2] === 0x00) {
       const nameLen = bytes[i + 3];
       if (nameLen > 10 && nameLen < 50) {
         const nameBytes = bytes.slice(i + 4, i + 4 + nameLen - 1);
@@ -283,7 +288,7 @@ function parseDirectory(bytes) {
           const p = i + 4 + nameLen;
           const size = ((bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]) >>> 0;
           const dt = parseDeviceName(name);
-          if (dt) files.push({ name, nameBytes, size, ...dt, checked: false, status: 'unknown', imported: false });
+          if (dt) files.push({ name, nameBytes, size, ver: bytes[i], ...dt, checked: false, status: 'unknown', imported: false });
           else rejectedNames.push(name);
           i += nameLen + 10;
           continue;

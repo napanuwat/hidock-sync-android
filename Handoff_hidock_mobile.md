@@ -62,7 +62,7 @@ HiDock (USB) ──WebUSB──► หน้า /hidock ใน browser (Chrome/E
 แล้ว `transferIn(epIn, 65536)` → ได้ directory blob ⚠️ **ต้องอ่านซ้ำจนเครื่องเงียบ** — ไฟล์เกิน ~1,100 ไฟล์ directory จะยาวเกิน 1 transfer ถ้าอ่านครั้งเดียวไฟล์ล่าสุดจะหาย (แก้ใน Android v1.4, 2026-12-25; desktop ยังอ่านครั้งเดียว)
 
 **Parse directory blob** (จาก `parseDirectory()`):
-- สแกน byte ต่อ byte หา signature `0x04` หรือ `0x05` ตามด้วย `0x00 0x00`
+- สแกน byte ต่อ byte หา signature `0x04` หรือ `0x05` ตามด้วย `0x00 0x00` ⚠️ byte แรกคือรหัส version ของไฟล์ ไม่ใช่ค่าคงที่ — ไฟล์ตั้งแต่ 2026-12-03 เป็น `0x0a` ต้องรับทุกค่าที่ไม่ใช่ 0 (แก้ใน Android v1.6; desktop ยังรับแค่ 04/05)
 - byte ถัดไป = `nameLen` (ใช้ได้เมื่อ 10 < nameLen < 50)
 - filename = ASCII จาก `offset+4` ยาว `nameLen - 1` — ต้องมี `.hd`/`.hda` ถึงนับ
 - ขนาดไฟล์อยู่ที่ **`offset+4+nameLen`** (มี 1 byte คั่นหลังชื่อ): **4 bytes big-endian = expectedBytes** ⚠️ ไม่ใช่ต่อจาก filename ทันที — เคยสรุปผิดแล้วทำให้โหลดไฟล์ไม่เต็ม (แก้ 2026-07-19)
