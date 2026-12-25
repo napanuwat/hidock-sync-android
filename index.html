@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.6
+<!-- HiDock Sync Android — v1.7
      HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
@@ -46,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.6</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.7</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -112,7 +112,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.6';
+const VERSION = 'v1.7';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -121,6 +121,8 @@ const P1_ROOT = '/00 Daily Records/_P1';       // path ใต้ OneDrive root
 const DEFAULT_CHECK_DAYS = 7;                   // เช็คสถานะ/แสดงผล default กี่วันล่าสุด
 const CHECK_DAY_OPTIONS = [7, 15, 30, 60];
 const CHUNK = 9830400;                          // 30 × 320KiB — upload session chunk
+// v1.7: ไฟล์ entry version 0x0a (ตั้งแต่ 2026-12-03) บีบอัดแน่นกว่าเดิม — วัดจาก HiNotes 9 ไฟล์ได้ ~2077 bytes/วินาที
+const BYTES_PER_SEC_BY_VER = { 0x0a: 2077 };
 const LIST_IDLE_MS = 2000;                      // scan: ไม่มีข้อมูลเพิ่มนานเท่านี้ = directory มาครบแล้ว
 const LIST_MAX_BYTES = 16 * 1048576;            // scan: เพดานกันวนไม่จบ
 const DEVICES = {
@@ -351,12 +353,26 @@ function stripHDA(raw) {
   return out;
 }
 
-// duration จริงจาก mp3 metadata (เบา ไม่ decode ทั้งไฟล์); fallback = สูตรตามรุ่นเครื่อง
-function getDurationMins(blob, sizeBytes) {
+const bpsOf = f => BYTES_PER_SEC_BY_VER[f.ver] || devInfo.bytesPerSec;
+
+// ดูหัวไฟล์ว่าเป็นเสียงรูปแบบไหน — pipeline ฝั่ง PC รับ .mp3 จึงห้ามตั้งชื่อ .mp3 ให้ไฟล์ที่ไม่ใช่
+function sniffAudio(b) {
+  const tag = String.fromCharCode(...b.subarray(0, 12));
+  if (tag.startsWith('ID3') || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && (b[1] & 0x06) !== 0)) return 'mp3';
+  if (tag.startsWith('OggS')) return 'ogg';
+  if (tag.startsWith('RIFF')) return 'wav';
+  if (tag.startsWith('#!AMR')) return 'amr';
+  if (tag.slice(4, 8) === 'ftyp') return 'm4a';
+  if (b[0] === 0xff && (b[1] & 0xf6) === 0xf0) return 'aac';
+  return 'unknown';
+}
+
+// duration จริงจาก mp3 metadata (เบา ไม่ decode ทั้งไฟล์); fallback = สูตรตามรุ่นเครื่อง/รุ่นไฟล์
+function getDurationMins(blob, sizeBytes, bytesPerSec) {
   return new Promise(resolve => {
     const url = URL.createObjectURL(blob);
     const a = new Audio();
-    const fallback = () => resolve(Math.max(1, Math.round(sizeBytes / devInfo.bytesPerSec / 60)));
+    const fallback = () => resolve(Math.max(1, Math.round(sizeBytes / bytesPerSec / 60)));
     const timer = setTimeout(() => { URL.revokeObjectURL(url); fallback(); }, 8000);
     a.addEventListener('loadedmetadata', () => {
       clearTimeout(timer); URL.revokeObjectURL(url);
@@ -540,7 +556,12 @@ async function importSelected() {
       const raw = await downloadFromDevice(f, n => setProgress(`${label}\n⬇ ${fmtMB(n)} / ${fmtMB(f.size)} (${Math.floor(n / f.size * 100)}%)`));
       if (raw.length === 0) throw new Error('ไม่ได้ข้อมูล');
       const mp3 = stripHDA(raw);
-      const mins = await getDurationMins(new Blob([mp3], { type: 'audio/mpeg' }), mp3.length);
+      const fmt = sniffAudio(mp3);
+      log(`${f.name}: ver 0x${(f.ver || 0).toString(16).padStart(2, '0')} raw ${raw.length} → ${mp3.length} bytes, รูปแบบ ${fmt}`);
+      log(`DIAG raw head: ${hex(raw.subarray(0, 24))}`);
+      log(`DIAG audio head: ${hex(mp3.subarray(0, 32))}`);
+      if (fmt !== 'mp3') throw new Error(`เสียงเป็นรูปแบบ ${fmt} ไม่ใช่ mp3 — ยังไม่ upload (ส่ง log ให้ดูก่อน)`);
+      const mins = await getDurationMins(new Blob([mp3], { type: 'audio/mpeg' }), mp3.length, bpsOf(f));
       const outName = `${f.key}(${mins}mins).mp3`;
       log(`${f.name} → ${outName} (${fmtMB(mp3.length)})`);
       setProgress(`${label}\n⬆ upload ${outName}...`);
@@ -555,14 +576,14 @@ async function importSelected() {
     await new Promise(s => setTimeout(s, 1500));   // เว้นช่วงระหว่างไฟล์ (ตาม desktop)
   }
   setProgress('');
-  setStatus(`🏁 เสร็จ: สำเร็จ ${done} / ล้มเหลว-ข้าม ${failed}`);
+  setStatus(`🏁 เสร็จ: สำเร็จ ${done} / ล้มเหลว-ข้าม ${failed}${failed ? ' — ดูสาเหตุใน Log (debug)' : ''}`);
   isImporting = false;
   $('btnSkip').style.display = 'none';
   updateSummary();
 }
 
 // ================= UI =================
-function estMinsExact(f) { return f.size / devInfo.bytesPerSec / 60; }
+function estMinsExact(f) { return f.size / bpsOf(f) / 60; }
 
 function visibleFiles() {
   const mode = $('filterSel').value;
@@ -599,7 +620,7 @@ function renderTable() {
     for (const f of byDate[d]) {
       const i = allFiles.indexOf(f);
       const dot = f.imported ? 'done' : f.status;
-      const est = Math.round(f.size / devInfo.bytesPerSec / 60);
+      const est = Math.round(estMinsExact(f));
       html += `<tr>
         <td><input type="checkbox" ${f.checked ? 'checked' : ''} ${f.status === 'local' ? 'disabled' : ''} onchange="toggleFile(${i}, this.checked)"></td>
         <td><span class="dot ${dot}" title="${f.status}"></span></td>
