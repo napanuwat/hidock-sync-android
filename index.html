@@ -1,6 +1,6 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.7
-     HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
+<!-- HiDock Sync Android — v1.8
+     HiDock (WebUSB) → strip HDA → .mp3 / .ogg (Opus) → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
 <html lang="th">
@@ -46,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.7</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.8</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -112,7 +112,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.7';
+const VERSION = 'v1.8';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -125,6 +125,8 @@ const CHUNK = 9830400;                          // 30 × 320KiB — upload sessi
 const BYTES_PER_SEC_BY_VER = { 0x0a: 2077 };
 const LIST_IDLE_MS = 2000;                      // scan: ไม่มีข้อมูลเพิ่มนานเท่านี้ = directory มาครบแล้ว
 const LIST_MAX_BYTES = 16 * 1048576;            // scan: เพดานกันวนไม่จบ
+const DRAIN_IDLE_MS = 300;                      // download: เงียบนานเท่านี้ = ไม่มีข้อมูลค้างจากคำสั่งก่อนหน้า
+const TAIL_IDLE_MS = 3000;                      // download: รอเศษท้ายไฟล์ได้นานสุดเท่านี้
 const DEVICES = {
   0x10D6: { name: 'HiDock Original', listCmd: '123400040000000e00000000', bytesPerSec: 16000 },
   0x3887: { name: 'P1 Mini',         listCmd: '123400040000000900000000', bytesPerSec: 12000 },
@@ -314,23 +316,52 @@ function parseDeviceName(name) {
   return { date: `${m[1]}-${mm}-${m[3]}`, time: `${m[4]}:${m[5]}:${m[6]}`, key: `${m[1]}${mm}${m[3]}_${m[4]}${m[5]}${m[6]}`, type };
 }
 
+// v1.8: ทิ้งข้อมูลที่ค้างจากคำสั่งก่อนหน้า (เช่น กดข้ามกลางไฟล์) ก่อนสั่งโหลดไฟล์ใหม่ ไม่งั้นไปปนหัวไฟล์ถัดไป
+async function drainStale() {
+  let n = 0;
+  while (n < LIST_MAX_BYTES) {
+    const res = await usbReadTimeout(DRAIN_IDLE_MS);
+    if (!res || !res.data || res.data.byteLength === 0) break;
+    n += res.data.byteLength;
+  }
+  if (n) log(`ทิ้งข้อมูลค้างจากคำสั่งก่อนหน้า ${n} bytes`);
+}
+
 async function downloadFromDevice(f, progressCb) {
   const cmd = new Uint8Array(12 + f.nameBytes.length);
   cmd.set([0x12, 0x34, 0x00, 0x05]);
   cmd[11] = f.nameBytes.length;
   cmd.set(f.nameBytes, 12);
+  await drainStale();
   await device.transferOut(epOut.endpointNumber, cmd);
-  const chunks = [];
-  let total = 0;
-  while (total < f.size) {
+  // v1.8: f.size = ขนาดเสียงล้วน แต่ข้อมูลที่ส่งมามี frame header 12 bytes แทรกทุก frame
+  // เดิมหยุดเมื่อ bytes ดิบ >= f.size → ถ้าจังหวะ transfer ลงตัว ท้ายไฟล์ค้างในเครื่อง ไฟล์นี้ขาดท้าย และไฟล์ถัดไปได้เศษนี้มานำหน้า
+  // จึงเดิน frame header ไปด้วยแล้วนับเฉพาะ bytes เสียง (ความยาว frame อ่านแบบเดียวกับ stripHDA)
+  const chunks = [], offs = [];
+  let total = 0, framed = null, hdrPos = 0, body = 0;
+  const byteAt = abs => { for (let k = chunks.length - 1; k >= 0; k--) if (abs >= offs[k]) return chunks[k][abs - offs[k]]; };
+  for (;;) {
     if (skipRequested) throw new Error('skipped');
+    // เลยจุดหยุดแบบเดิมแล้ว = เหลือแค่เศษท้ายไฟล์ → อ่านแบบมี timeout กันค้างถ้าเครื่องไม่ส่งต่อ
+    const tail = total >= f.size;
     let res;
-    try { res = await usbRead(); }
+    try { res = tail ? await usbReadTimeout(TAIL_IDLE_MS) : await usbRead(); }
     catch (e) { log('read error: ' + e.message); break; }
+    if (res === null) { log(`รอท้ายไฟล์แล้วไม่มา — ได้เสียง ${body}/${f.size} bytes`); break; }
     if (!res.data || res.data.byteLength === 0) { log('chunk ว่าง — หยุด'); break; }
-    chunks.push(new Uint8Array(res.data.buffer));
+    offs.push(total);
+    chunks.push(viewBytes(res.data));
     total += res.data.byteLength;
-    progressCb(total);
+    progressCb(Math.min(total, f.size));
+    if (framed === null && total >= 2) framed = byteAt(0) === 0x12 && byteAt(1) === 0x34;
+    if (framed) {
+      while (hdrPos + 12 <= total) {
+        if (byteAt(hdrPos) !== 0x12 || byteAt(hdrPos + 1) !== 0x34) { log(`frame header หลุดที่ offset ${hdrPos} — กลับไปนับ bytes ดิบ`); framed = false; break; }
+        const len = (byteAt(hdrPos + 10) << 8) | byteAt(hdrPos + 11);
+        body += len; hdrPos += 12 + len;
+      }
+    }
+    if (framed ? (body >= f.size && total >= hdrPos) : total >= f.size) break;
   }
   const raw = new Uint8Array(total);
   let off = 0;
@@ -355,7 +386,25 @@ function stripHDA(raw) {
 
 const bpsOf = f => BYTES_PER_SEC_BY_VER[f.ver] || devInfo.bytesPerSec;
 
-// ดูหัวไฟล์ว่าเป็นเสียงรูปแบบไหน — pipeline ฝั่ง PC รับ .mp3 จึงห้ามตั้งชื่อ .mp3 ให้ไฟล์ที่ไม่ใช่
+// v1.8: รูปแบบที่ upload ได้ → นามสกุล/MIME (ไฟล์ entry 0x0a เป็น Ogg Opus — upload เป็น .ogg ตามเนื้อจริง)
+const UPLOAD_FMT = { mp3: { ext: 'mp3', mime: 'audio/mpeg' }, ogg: { ext: 'ogg', mime: 'audio/ogg' } };
+
+// ความยาว Ogg Opus (วินาที) จาก granule position ของ page สุดท้าย (หน่วย 48 kHz เสมอ) ลบ pre-skip — คืน null ถ้าอ่านไม่ได้
+function oggOpusSeconds(b) {
+  if (b.length < 47 || String.fromCharCode(...b.subarray(28, 36)) !== 'OpusHead') return null;
+  const preSkip = b[38] | (b[39] << 8);
+  for (let i = b.length - 27; i >= 0; i--) {
+    if (b[i] !== 0x4f || b[i + 1] !== 0x67 || b[i + 2] !== 0x67 || b[i + 3] !== 0x53 || b[i + 4] !== 0) continue;
+    const lo = (b[i + 6] | (b[i + 7] << 8) | (b[i + 8] << 16) | (b[i + 9] << 24)) >>> 0;
+    const hi = (b[i + 10] | (b[i + 11] << 8) | (b[i + 12] << 16) | (b[i + 13] << 24)) >>> 0;
+    if (hi === 0xffffffff && lo === 0xffffffff) continue;   // page ที่ไม่มี packet จบ — ดู page ก่อนหน้า
+    const secs = (hi * 4294967296 + lo - preSkip) / 48000;
+    return secs > 0 ? secs : null;
+  }
+  return null;
+}
+
+// ดูหัวไฟล์ว่าเป็นเสียงรูปแบบไหน — ตั้งนามสกุลตามเนื้อจริง ห้ามตั้ง .mp3 ให้ไฟล์ที่ไม่ใช่ mp3
 function sniffAudio(b) {
   const tag = String.fromCharCode(...b.subarray(0, 12));
   if (tag.startsWith('ID3') || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && (b[1] & 0x06) !== 0)) return 'mp3';
@@ -560,9 +609,15 @@ async function importSelected() {
       log(`${f.name}: ver 0x${(f.ver || 0).toString(16).padStart(2, '0')} raw ${raw.length} → ${mp3.length} bytes, รูปแบบ ${fmt}`);
       log(`DIAG raw head: ${hex(raw.subarray(0, 24))}`);
       log(`DIAG audio head: ${hex(mp3.subarray(0, 32))}`);
-      if (fmt !== 'mp3') throw new Error(`เสียงเป็นรูปแบบ ${fmt} ไม่ใช่ mp3 — ยังไม่ upload (ส่ง log ให้ดูก่อน)`);
-      const mins = await getDurationMins(new Blob([mp3], { type: 'audio/mpeg' }), mp3.length, bpsOf(f));
-      const outName = `${f.key}(${mins}mins).mp3`;
+      const out = UPLOAD_FMT[fmt];
+      if (!out) throw new Error(`เสียงเป็นรูปแบบ ${fmt} ที่ไม่รู้จัก — ยังไม่ upload (ส่ง log ให้ดูก่อน)`);
+      // v1.8: ไฟล์ไม่ครบห้าม upload — ไม่งั้นชื่อไปจองที่บน OneDrive แล้วรอบหน้าจะถูกมองว่า sync แล้ว
+      if (mp3.length < f.size) throw new Error(`ได้เสียงไม่ครบ ${mp3.length}/${f.size} bytes — ไม่ upload ลองใหม่อีกรอบ`);
+      if (mp3.length > f.size) log(`หมายเหตุ: ได้เสียง ${mp3.length} bytes มากกว่าที่ directory บอก (${f.size})`);
+      const secs = fmt === 'ogg' ? oggOpusSeconds(mp3) : null;
+      const mins = secs ? Math.max(1, Math.round(secs / 60))
+        : await getDurationMins(new Blob([mp3], { type: out.mime }), mp3.length, bpsOf(f));
+      const outName = `${f.key}(${mins}mins).${out.ext}`;
       log(`${f.name} → ${outName} (${fmtMB(mp3.length)})`);
       setProgress(`${label}\n⬆ upload ${outName}...`);
       await uploadToOneDrive(f, mp3, outName, n => setProgress(`${label}\n⬆ ${fmtMB(n)} / ${fmtMB(mp3.length)} (${Math.floor(n / mp3.length * 100)}%)`));
