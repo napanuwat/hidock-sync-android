@@ -1,5 +1,20 @@
 # Version History — HiDock Sync Android
 
+## v1.4 (2026-12-25)
+**Requirement:** เปิดแอปแล้วรายชื่อไฟล์แสดงล่าสุดถึงแค่ 2 Dec — ไฟล์ที่อัดหลังจากนั้นไม่ขึ้นเลย
+
+**สาเหตุ:** `scanFiles()` อ่าน directory ด้วย `transferIn(65536)` ครั้งเดียว พอไฟล์บนเครื่องเยอะจน directory ยาวเกิน 65536 bytes (ราว 1,100 ไฟล์) ส่วนที่เกินถูกทิ้ง เครื่องเรียงไฟล์เก่า→ใหม่ ไฟล์ล่าสุดจึงเป็นกลุ่มที่หาย
+
+**สิ่งที่แก้:**
+- `scanFiles()` อ่านต่อเนื่องจนเครื่องเงียบ 2 วินาที (`LIST_IDLE_MS`) แล้วค่อยรวมเป็น blob เดียว — มีเพดาน 16 MB กันวนไม่จบ และแสดง KB ที่อ่านได้ระหว่างสแกน
+- เพิ่ม `usbRead()` / `usbReadTimeout()`: WebUSB ยกเลิก `transferIn` ที่ค้างไม่ได้ จึงเก็บ read ที่ค้างตอนหมดเวลาไว้ใน `pendingRead` ให้คำสั่งถัดไป (scan ซ้ำ / download) ใช้ต่อ ไม่งั้น read ค้างจะกินข้อมูลก้อนแรกของไฟล์ที่โหลด — `downloadFromDevice()` เปลี่ยนมาอ่านผ่าน `usbRead()`
+- เพิ่ม `deframe()`: ตัด frame header 12 bytes ออกก่อน parse เพราะ entry ที่คร่อมรอยต่อ frame จะมี header แทรกกลางชื่อไฟล์ทำให้หลุด — parse ทั้งแบบดิบและแบบตัด header แล้วใช้ผลที่ได้ไฟล์มากกว่า (offset ใน `parseDirectory()` ไม่ได้แตะ)
+- กันไฟล์ซ้ำตามชื่อ + log เพิ่ม: จำนวน transfer และจำนวนไฟล์ที่ parse ได้แต่ละแบบ
+
+**ทดสอบแล้ว:** จำลอง directory 1,800 ไฟล์ (102,912 bytes, 2 transfers) ด้วย node — ได้ครบ 1,800 ไฟล์ **ยังไม่ได้ทดสอบกับ P1 Mini จริง**
+
+**ค้าง:** หน้า desktop (`PY_PersonalPortal/templates/hidock.html`) มี bug เดียวกัน ยังไม่ได้แก้
+
 ## v1.3 (2026-08-14)
 **Requirement:** เพิ่ม filter ตามความยาวไฟล์ (0-1 / 1-5 / 5-60 นาที) + filter ประเภท record (Normal / Whisper) + ปุ่ม Select New ที่เลือกเฉพาะไฟล์ยังไม่เคย sync ตาม filter ปัจจุบัน
 

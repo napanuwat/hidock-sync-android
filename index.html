@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.3
+<!-- HiDock Sync Android — v1.4
      HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
@@ -46,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.3</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.4</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -111,7 +111,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.3';
+const VERSION = 'v1.4';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -120,6 +120,8 @@ const P1_ROOT = '/00 Daily Records/_P1';       // path ใต้ OneDrive root
 const DEFAULT_CHECK_DAYS = 7;                   // เช็คสถานะ/แสดงผล default กี่วันล่าสุด
 const CHECK_DAY_OPTIONS = [7, 15, 30, 60];
 const CHUNK = 9830400;                          // 30 × 320KiB — upload session chunk
+const LIST_IDLE_MS = 2000;                      // scan: ไม่มีข้อมูลเพิ่มนานเท่านี้ = directory มาครบแล้ว
+const LIST_MAX_BYTES = 16 * 1048576;            // scan: เพดานกันวนไม่จบ
 const DEVICES = {
   0x10D6: { name: 'HiDock Original', listCmd: '123400040000000e00000000', bytesPerSec: 16000 },
   0x3887: { name: 'P1 Mini',         listCmd: '123400040000000900000000', bytesPerSec: 12000 },
@@ -130,6 +132,7 @@ let device = null, epOut = null, epIn = null, devInfo = null;
 let allFiles = [];            // {name,nameBytes,size,date,time,key,checked,status,imported}
 let skipRequested = false, isImporting = false;
 let existingByDate = {};      // date → [names on OneDrive]
+let pendingRead = null;       // transferIn ที่ค้างจากการรอแบบมี timeout — ต้องใช้ต่อ ห้ามทิ้ง (ไม่งั้นกินข้อมูลของคำสั่งถัดไป)
 const folderEnsured = new Set();
 
 const $ = id => document.getElementById(id);
@@ -145,6 +148,7 @@ async function connect() {
     if (!navigator.usb) { setStatus('❌ Browser นี้ไม่มี WebUSB — ใช้ Chrome'); return; }
     device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x10D6 }, { vendorId: 0x3887 }] });
     devInfo = DEVICES[device.vendorId];
+    pendingRead = null;
     log(`อุปกรณ์: ${devInfo.name} (0x${device.vendorId.toString(16)})`);
     await device.open();
     if (device.configuration === null) await device.selectConfiguration(1);
@@ -166,14 +170,74 @@ async function connect() {
   } catch (e) { setStatus('❌ Connect: ' + e.message); }
 }
 
+// อ่าน 1 ก้อนจากเครื่อง — ถ้ามี read ค้างจากรอบก่อน ใช้ตัวนั้นก่อน
+function usbRead() {
+  const p = pendingRead || device.transferIn(epIn.endpointNumber, 65536);
+  pendingRead = null;
+  return p;
+}
+
+// อ่านแบบมี timeout — หมดเวลาคืน null และเก็บ read ที่ค้างไว้ให้ usbRead() ครั้งถัดไป
+async function usbReadTimeout(ms) {
+  const p = usbRead();
+  let timer;
+  const res = await Promise.race([p, new Promise(r => { timer = setTimeout(() => r(null), ms); })]);
+  clearTimeout(timer);
+  if (res === null) { pendingRead = p; p.catch(() => {}); }
+  return res;
+}
+
+const viewBytes = d => new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+
+// ตัด frame header (12 34 | cmd 2 | seq 4 | len 4) ออก เหลือ body ต่อกัน — คืน null ถ้า blob ไม่ได้เรียงเป็น frame พอดี
+function deframe(bytes) {
+  if (bytes.length < 12 || bytes[0] !== 0x12 || bytes[1] !== 0x34) return null;
+  const parts = [];
+  let off = 0, total = 0;
+  while (off + 12 <= bytes.length) {
+    if (bytes[off] !== 0x12 || bytes[off + 1] !== 0x34) return null;
+    const pad = bytes[off + 8];
+    const len = (bytes[off + 9] << 16) | (bytes[off + 10] << 8) | bytes[off + 11];
+    const body = bytes.subarray(off + 12, Math.min(off + 12 + len, bytes.length));
+    parts.push(body); total += body.length;
+    off += 12 + len + pad;
+  }
+  if (off < bytes.length) return null;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
 async function scanFiles() {
   try {
     setStatus('กำลังสแกน directory...');
     await device.transferOut(epOut.endpointNumber, hexToBytes(devInfo.listCmd));
-    const res = await device.transferIn(epIn.endpointNumber, 65536);
-    const bytes = new Uint8Array(res.data.buffer);
-    log(`directory blob ${bytes.length} bytes`);
-    allFiles = parseDirectory(bytes);
+    // v1.4: directory ยาวเกิน 1 transfer (65536 bytes) ได้ — อ่านต่อจนเครื่องเงียบ ไม่งั้นไฟล์ท้ายรายการ (ล่าสุด) หาย
+    const chunks = [];
+    let total = 0;
+    let res = await usbRead();
+    while (res && res.data && res.data.byteLength > 0) {
+      chunks.push(viewBytes(res.data));
+      total += res.data.byteLength;
+      if (total >= LIST_MAX_BYTES) { log('directory เกินเพดาน — หยุดอ่าน'); break; }
+      setStatus(`กำลังสแกน directory... ${Math.round(total / 1024)} KB`);
+      res = await usbReadTimeout(LIST_IDLE_MS);
+    }
+    const bytes = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { bytes.set(c, off); off += c.length; }
+    log(`directory blob ${bytes.length} bytes (${chunks.length} transfers)`);
+    // entry ที่คร่อมรอยต่อ frame จะมี header แทรกกลาง — ลอง parse แบบตัด header ด้วย แล้วใช้ผลที่ได้ไฟล์มากกว่า
+    let parsed = parseDirectory(bytes);
+    const body = deframe(bytes);
+    if (body) {
+      const alt = parseDirectory(body);
+      log(`parse: raw ${parsed.length} ไฟล์ / deframed ${alt.length} ไฟล์`);
+      if (alt.length > parsed.length) parsed = alt;
+    }
+    const seen = new Set();
+    allFiles = parsed.filter(f => !seen.has(f.name) && seen.add(f.name));
     allFiles.sort((a, b) => b.key.localeCompare(a.key));   // ล่าสุดก่อน
     setStatus(`✅ พบ ${allFiles.length} ไฟล์บนเครื่อง`);
     renderTable();
@@ -229,7 +293,7 @@ async function downloadFromDevice(f, progressCb) {
   while (total < f.size) {
     if (skipRequested) throw new Error('skipped');
     let res;
-    try { res = await device.transferIn(epIn.endpointNumber, 65536); }
+    try { res = await usbRead(); }
     catch (e) { log('read error: ' + e.message); break; }
     if (!res.data || res.data.byteLength === 0) { log('chunk ว่าง — หยุด'); break; }
     chunks.push(new Uint8Array(res.data.buffer));

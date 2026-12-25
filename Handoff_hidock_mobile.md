@@ -59,7 +59,7 @@ HiDock (USB) ──WebUSB──► หน้า /hidock ใน browser (Chrome/E
 | P1 Mini | `123400040000000900000000` |
 | HiDock Original | `123400040000000e00000000` |
 
-แล้ว `transferIn(epIn, 65536)` หนึ่งครั้ง → ได้ directory blob
+แล้ว `transferIn(epIn, 65536)` → ได้ directory blob ⚠️ **ต้องอ่านซ้ำจนเครื่องเงียบ** — ไฟล์เกิน ~1,100 ไฟล์ directory จะยาวเกิน 1 transfer ถ้าอ่านครั้งเดียวไฟล์ล่าสุดจะหาย (แก้ใน Android v1.4, 2026-12-25; desktop ยังอ่านครั้งเดียว)
 
 **Parse directory blob** (จาก `parseDirectory()`):
 - สแกน byte ต่อ byte หา signature `0x04` หรือ `0x05` ตามด้วย `0x00 0x00`
