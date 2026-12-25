@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- HiDock Sync Android — v1.4
+<!-- HiDock Sync Android — v1.5
      HiDock (WebUSB) → strip HDA → .mp3 → upload OneDrive ผ่าน Microsoft Graph
      Auth: device code flow ผ่าน Cloudflare Worker proxy (worker/worker.js)
      Protocol อ้างอิง Handoff_hidock_mobile.md + ต้นฉบับ PY_PersonalPortal/templates/hidock.html -->
@@ -46,7 +46,7 @@
 </style>
 </head>
 <body>
-<h1>HiDock Sync <small style="color:#666">v1.4</small></h1>
+<h1>HiDock Sync <small style="color:#666">v1.5</small></h1>
 
 <div id="toolbar">
   <button id="btnConnect" class="primary">🔌 Connect HiDock</button>
@@ -99,6 +99,7 @@
 
 <details>
   <summary>Log (debug)</summary>
+  <button id="btnCopyLog" style="margin:8px 0">📋 Copy log</button>
   <div id="log"></div>
 </details>
 
@@ -111,7 +112,7 @@
 'use strict';
 
 // ================= config =================
-const VERSION = 'v1.4';
+const VERSION = 'v1.5';
 const WORKER_URL = 'https://hidock-auth.hidock-napanuwat.workers.dev';
 const CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';               // MS Graph Command Line Tools (public client)
 const SCOPE = 'Files.ReadWrite User.Read offline_access';
@@ -228,6 +229,7 @@ async function scanFiles() {
     let off = 0;
     for (const c of chunks) { bytes.set(c, off); off += c.length; }
     log(`directory blob ${bytes.length} bytes (${chunks.length} transfers)`);
+    logScanDiag(bytes, chunks);
     // entry ที่คร่อมรอยต่อ frame จะมี header แทรกกลาง — ลอง parse แบบตัด header ด้วย แล้วใช้ผลที่ได้ไฟล์มากกว่า
     let parsed = parseDirectory(bytes);
     const body = deframe(bytes);
@@ -236,6 +238,8 @@ async function scanFiles() {
       log(`parse: raw ${parsed.length} ไฟล์ / deframed ${alt.length} ไฟล์`);
       if (alt.length > parsed.length) parsed = alt;
     }
+    if (parsed.length) log(`DIAG ลำดับบนเครื่อง: แรก ${parsed[0].name} / ท้าย ${parsed[parsed.length - 1].name}`);
+    log(`DIAG ชื่อที่อ่านวันที่ไม่ออก ${rejectedNames.length} ชื่อ${rejectedNames.length ? ': ' + rejectedNames.slice(-6).join(' | ') : ''}`);
     const seen = new Set();
     allFiles = parsed.filter(f => !seen.has(f.name) && seen.add(f.name));
     allFiles.sort((a, b) => b.key.localeCompare(a.key));   // ล่าสุดก่อน
@@ -245,7 +249,27 @@ async function scanFiles() {
   } catch (e) { setStatus('❌ Scan: ' + e.message); }
 }
 
+// v1.5: ตัววินิจฉัย — ให้ log บอกว่าไฟล์หายที่ขั้นรับข้อมูล / หา entry / อ่านชื่อ
+const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join(' ');
+const ascii = b => Array.from(b, x => (x >= 32 && x < 127) ? String.fromCharCode(x) : '.').join('');
+function logScanDiag(bytes, chunks) {
+  log('DIAG transfers: ' + chunks.slice(0, 30).map(c => c.length).join(','));
+  log('DIAG head: ' + hex(bytes.subarray(0, 32)));
+  log('DIAG tail: ' + hex(bytes.subarray(Math.max(0, bytes.length - 48))));
+  const hits = [];
+  for (let i = 0; i < bytes.length - 2; i++) if (bytes[i] === 0x2e && bytes[i + 1] === 0x68 && bytes[i + 2] === 0x64) hits.push(i);
+  log(`DIAG ".hd" ใน blob: ${hits.length} จุด`);
+  for (const h of [hits[0], hits[hits.length - 1]]) {
+    if (h === undefined) continue;
+    const a = Math.max(0, h - 34), b = Math.min(bytes.length, h + 12);
+    log(`DIAG @${h}: ${ascii(bytes.subarray(a, b))}`);
+    log(`DIAG @${h} hex: ${hex(bytes.subarray(a, b))}`);
+  }
+}
+
+let rejectedNames = [];
 function parseDirectory(bytes) {
+  rejectedNames = [];
   const files = [];
   let i = 0;
   while (i < bytes.length - 8) {
@@ -260,6 +284,7 @@ function parseDirectory(bytes) {
           const size = ((bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]) >>> 0;
           const dt = parseDeviceName(name);
           if (dt) files.push({ name, nameBytes, size, ...dt, checked: false, status: 'unknown', imported: false });
+          else rejectedNames.push(name);
           i += nameLen + 10;
           continue;
         }
@@ -604,6 +629,10 @@ $('btnScan').onclick = scanFiles;
 $('btnCheck').onclick = checkOneDrive;
 $('btnImport').onclick = importSelected;
 $('btnSkip').onclick = () => { skipRequested = true; };
+$('btnCopyLog').onclick = async () => {
+  try { await navigator.clipboard.writeText($('log').textContent); $('btnCopyLog').textContent = '✅ Copy แล้ว'; }
+  catch (e) { $('btnCopyLog').textContent = '❌ Copy ไม่ได้ — กดค้างที่ log แล้วเลือกเอง'; }
+};
 $('checkDaysSel').onchange = () => {
   $('recentFilterOption').textContent = `${getCheckDays()} วันล่าสุด`;
   renderTable();
